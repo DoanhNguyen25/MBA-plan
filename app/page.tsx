@@ -27,7 +27,8 @@ export default function Home() {
   const [selected, setSelected] = useState<Field | null>(null);
   const [draft, setDraft] = useState('');
   const [fontSize, setFontSize] = useState(10);
-  const [connection, setConnection] = useState<'loading' | 'cloud' | 'demo'>('loading');
+  const [connection, setConnection] = useState<'loading' | 'cloud' | 'demo' | 'error'>('loading');
+  const [liveConnected, setLiveConnected] = useState(false);
   const [saving, setSaving] = useState(false);
   const [toast, setToast] = useState('');
   const [search, setSearch] = useState('');
@@ -39,6 +40,7 @@ export default function Home() {
   const channelRef = useRef<RealtimeChannel | null>(null);
   const manifestRef = useRef<Manifest | null>(null);
   const editsRef = useRef(edits);
+  const presenceRequestRef = useRef(0);
 
   useEffect(() => { actorRef.current = actor; }, [actor]);
   useEffect(() => { tabRef.current = activeTab; }, [activeTab]);
@@ -96,10 +98,11 @@ export default function Home() {
         if (action === 'leave') await channel.untrack();
         else await channel.track({ name: currentActor.name, tab: tabRef.current, pageId: fieldId?.split('-').slice(0, 2).join('-'), fieldId, changedAt: Date.now() });
       } else if (process.env.NODE_ENV === 'development' && !process.env.NEXT_PUBLIC_SUPABASE_URL && !process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY) {
+        const requestId = ++presenceRequestRef.current;
         const response = await fetch('/api/presence', { method: 'POST', keepalive: true, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ...currentActor, tab: tabRef.current, fieldId, action: action === 'leave' ? 'leave' : 'heartbeat' }) });
         if (!response.ok) throw new Error('Presence unavailable');
         const payload = await response.json();
-        if (action !== 'leave' && actorRef.current?.userId === currentActor.userId) setActivePeople((payload.members as Person[]).filter((p) => p.userId !== currentActor.userId));
+        if (action !== 'leave' && requestId === presenceRequestRef.current && actorRef.current?.userId === currentActor.userId) setActivePeople((payload.members as Person[]).filter((p) => p.userId !== currentActor.userId));
       }
     } catch { /* transient connection; presence will recover on next heartbeat */ }
   }, []);
@@ -121,7 +124,7 @@ export default function Home() {
         if (!cancelled && rows.length) rows.forEach((row: Record<string, unknown>) => applyRemoteEdit(row));
         if (!cancelled) setConnection(payload.configured === false ? 'demo' : 'cloud');
       } catch {
-        if (!cancelled) setConnection('demo');
+        if (!cancelled) setConnection(supabaseUrl || anonKey ? 'error' : 'demo');
       }
     };
 
@@ -141,8 +144,11 @@ export default function Home() {
         });
         channel.subscribe((status) => {
           if (status === 'SUBSCRIBED' && !cancelled) {
-            setConnection('cloud');
-            void channel?.track({ name: actor.name, tab: tabRef.current, pageId: undefined, changedAt: Date.now() });
+            setLiveConnected(true);
+            void channel?.track({ name: actor.name, tab: tabRef.current, pageId: fieldRef.current?.split('-').slice(0, 2).join('-'), fieldId: fieldRef.current, changedAt: Date.now() });
+          } else if (!cancelled && (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED')) {
+            setLiveConnected(false);
+            setActivePeople([]);
           }
         });
         channelRef.current = channel;
@@ -161,14 +167,20 @@ export default function Home() {
       }).catch(() => undefined);
     }, 7000);
     void sendPresence('heartbeat', fieldRef.current);
-    const heartbeat = window.setInterval(() => { void sendPresence('heartbeat', fieldRef.current); }, 2500);
+    const heartbeat = window.setInterval(() => { void sendPresence('heartbeat', fieldRef.current); }, channel ? 2500 : 1000);
+    const onVisible = () => { if (document.visibilityState === 'visible') void sendPresence('heartbeat', fieldRef.current); };
     const onUnload = () => { void sendPresence('leave'); };
     window.addEventListener('beforeunload', onUnload);
+    window.addEventListener('focus', onVisible);
+    document.addEventListener('visibilitychange', onVisible);
     return () => {
       cancelled = true;
       window.clearInterval(poll);
       window.clearInterval(heartbeat);
       window.removeEventListener('beforeunload', onUnload);
+      window.removeEventListener('focus', onVisible);
+      document.removeEventListener('visibilitychange', onVisible);
+      setLiveConnected(false);
       if (!channel) void sendPresence('leave');
       if (channel && client) { void channel.untrack(); void client.removeChannel(channel); }
       if (channelRef.current === channel) channelRef.current = null;
@@ -211,7 +223,7 @@ export default function Home() {
       setConnection('cloud');
       notify('Đã lưu thay đổi và đồng bộ với nhóm');
     } catch {
-      setConnection('demo');
+      setConnection(process.env.NEXT_PUBLIC_SUPABASE_URL ? 'error' : 'demo');
       notify('Đã lưu trên trình duyệt này; máy khác chưa đồng bộ');
     } finally { setSaving(false); setSelected(null); fieldRef.current = undefined; void sendPresence('heartbeat'); }
   };
@@ -235,7 +247,7 @@ export default function Home() {
       const response = await fetch('/api/changes', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ fieldId: selected.id, value: original.value, fontSize: original.fs, editor: actor?.name }) });
       if (!response.ok) throw new Error('offline');
     } catch { /* local reset still applies */ }
-    setSelected(null); fieldRef.current = undefined; notify('Đã khôi phục nội dung gốc');
+    setSelected(null); fieldRef.current = undefined; void sendPresence('heartbeat'); notify('Đã khôi phục nội dung gốc');
   };
 
   const exportJson = () => {
@@ -281,7 +293,7 @@ export default function Home() {
       <div className="top-divider" />
       <div className="workspace-label"><span className="workspace-dot" />Không gian cộng tác <span className="chevron">⌄</span></div>
       <div className="top-actions">
-        <span className={`connection ${connection}`}><i />{connection === 'cloud' ? 'Đang đồng bộ' : connection === 'demo' ? 'Chế độ demo' : 'Đang kết nối'}</span>
+        <span className={`connection ${connection}`}><i />{connection === 'cloud' ? (liveConnected ? 'Đang đồng bộ' : 'Mất kết nối realtime') : connection === 'demo' ? 'Chế độ demo' : connection === 'error' ? 'Lỗi kết nối dữ liệu' : 'Đang kết nối'}</span>
         <button className="icon-action" onClick={() => window.print()} title="In bài đang mở">⌑</button>
         <button className="icon-action" onClick={exportJson} title="Xuất dữ liệu JSON">⇩</button>
         <label className="icon-action import-action" title="Nhập dữ liệu JSON">⇧<input type="file" accept="application/json,.json" onChange={(e) => { void importJson(e.target.files?.[0]); e.target.value = ''; }} /></label>
@@ -320,7 +332,7 @@ export default function Home() {
           <div className="doc-actions"><button className="soft-button" onClick={() => window.print()}><span>⌑</span> In</button><button className="primary-button" onClick={exportJson}><span>⇩</span> Xuất bản sao</button></div>
         </div>
         <div className="collab-strip">
-          <div className="presence-line"><span className="live-dot" /><strong>{activePeople.length ? `${activePeople.length + 1} thành viên` : 'Bạn đang làm việc'}</strong><span className="presence-separator">·</span>{connection === 'demo' ? 'Demo: nội dung chỉ lưu trên trình duyệt này' : activePeople.length ? 'cùng cộng tác trực tiếp' : 'mời nhóm vào cùng chỉnh sửa'}</div>
+          <div className="presence-line"><span className="live-dot" /><strong>{activePeople.length ? `${activePeople.length + 1} thành viên` : 'Bạn đang làm việc'}</strong><span className="presence-separator">·</span>{connection === 'demo' || connection === 'error' ? 'Nội dung chưa đồng bộ với nhóm' : activePeople.length ? 'cùng cộng tác trực tiếp' : 'mời nhóm vào cùng chỉnh sửa'}</div>
           <div className="presence-avatars"><div className="avatar-row"><span className="avatar own" style={{ '--avatar': COLORS[actor.name] } as React.CSSProperties} title={`${actor.name} (bạn)`}>{actor.name[0]}</span>{activePeople.slice(0, 5).map((person) => <span key={person.userId} className="avatar presence-avatar" style={{ '--avatar': COLORS[person.name] ?? '#698099' } as React.CSSProperties} title={`${person.name} · ${getFieldLabel(person.fieldId)}`}>{person.name[0]}</span>)}</div>{activePeople.some((p) => p.fieldId) && <span className="editing-now">{activePeople.find((p) => p.fieldId)?.name} đang chỉnh sửa</span>}</div>
           <div className="collab-search"><span>⌕</span><input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Tìm nội dung…" /><kbd>⌘ K</kbd></div>
         </div>

@@ -55,6 +55,8 @@ create policy "members can read edit history" on public.edit_history
   );
 
 grant select on public.field_edits to anon, authenticated;
+-- Supabase projects can disable automatic API grants for new tables.
+grant select on public.field_edits to service_role;
 grant select on public.edit_history, public.team_members to authenticated;
 revoke insert, update, delete on public.field_edits from anon, authenticated;
 revoke insert, update, delete on public.edit_history, public.team_members from anon, authenticated;
