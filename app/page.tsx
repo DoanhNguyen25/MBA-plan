@@ -41,6 +41,11 @@ export default function Home() {
   const manifestRef = useRef<Manifest | null>(null);
   const editsRef = useRef(edits);
   const presenceRequestRef = useRef(0);
+  const presenceReadyRef = useRef(false);
+  const presenceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const presenceTimesRef = useRef<number[]>([]);
+  const lastPresenceRef = useRef('');
+  const desiredPresenceRef = useRef<{ tab: string; fieldId?: string }>({ tab: 'b2' });
 
   useEffect(() => { actorRef.current = actor; }, [actor]);
   useEffect(() => { tabRef.current = activeTab; }, [activeTab]);
@@ -89,14 +94,48 @@ export default function Home() {
     setActivity((prev) => [{ name: by, label, when: at }, ...prev].slice(0, 8));
   }, []);
 
+  // Presence is stateful: Supabase maintains the session without repeated track calls.
+  // Reserve one of the five allowed calls per 30 seconds for an explicit untrack.
+  const schedulePresence = useCallback(() => {
+    if (presenceTimerRef.current) clearTimeout(presenceTimerRef.current);
+    const publish = () => {
+      presenceTimerRef.current = null;
+      const channel = channelRef.current;
+      const currentActor = actorRef.current;
+      if (!presenceReadyRef.current || !channel || !currentActor) return;
+      const state = desiredPresenceRef.current;
+      const signature = JSON.stringify([currentActor.userId, state.tab, state.fieldId ?? null]);
+      if (signature === lastPresenceRef.current) return;
+      const now = Date.now();
+      presenceTimesRef.current = presenceTimesRef.current.filter((time) => now - time < 30_000);
+      if (presenceTimesRef.current.length >= 4) {
+        presenceTimerRef.current = setTimeout(publish, Math.max(1, 30_050 - (now - presenceTimesRef.current[0])));
+        return;
+      }
+      presenceTimesRef.current.push(now);
+      lastPresenceRef.current = signature;
+      void channel.track({ name: currentActor.name, tab: state.tab, fieldId: state.fieldId, pageId: state.fieldId?.split('-').slice(0, 2).join('-') }).then((result) => {
+        if (result !== 'ok' && lastPresenceRef.current === signature) lastPresenceRef.current = '';
+      }).catch(() => { if (lastPresenceRef.current === signature) lastPresenceRef.current = ''; });
+    };
+    presenceTimerRef.current = setTimeout(publish, 150);
+  }, []);
+
   const sendPresence = useCallback(async (action: 'enter' | 'heartbeat' | 'leave', fieldId?: string) => {
     const currentActor = actorRef.current;
     const channel = channelRef.current;
     if (!currentActor) return;
     try {
       if (channel) {
-        if (action === 'leave') await channel.untrack();
-        else await channel.track({ name: currentActor.name, tab: tabRef.current, pageId: fieldId?.split('-').slice(0, 2).join('-'), fieldId, changedAt: Date.now() });
+        if (action === 'leave') {
+          if (presenceTimerRef.current) clearTimeout(presenceTimerRef.current);
+          presenceTimerRef.current = null;
+          presenceReadyRef.current = false;
+          await channel.untrack();
+        } else {
+          desiredPresenceRef.current = { tab: tabRef.current, fieldId };
+          if (presenceReadyRef.current) schedulePresence();
+        }
       } else if (process.env.NODE_ENV === 'development' && !process.env.NEXT_PUBLIC_SUPABASE_URL && !process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY) {
         const requestId = ++presenceRequestRef.current;
         const response = await fetch('/api/presence', { method: 'POST', keepalive: true, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ...currentActor, tab: tabRef.current, fieldId, action: action === 'leave' ? 'leave' : 'heartbeat' }) });
@@ -105,7 +144,7 @@ export default function Home() {
         if (action !== 'leave' && requestId === presenceRequestRef.current && actorRef.current?.userId === currentActor.userId) setActivePeople((payload.members as Person[]).filter((p) => p.userId !== currentActor.userId));
       }
     } catch { /* transient connection; presence will recover on next heartbeat */ }
-  }, []);
+  }, [schedulePresence]);
 
   useEffect(() => {
     if (!actor || !manifest) return;
@@ -142,16 +181,19 @@ export default function Home() {
         channel.on('postgres_changes', { event: '*', schema: 'public', table: 'field_edits' }, (payload) => {
           if (payload.new && 'field_id' in payload.new) applyRemoteEdit(payload.new as Record<string, unknown>);
         });
+        channelRef.current = channel;
         channel.subscribe((status) => {
           if (status === 'SUBSCRIBED' && !cancelled) {
             setLiveConnected(true);
-            void channel?.track({ name: actor.name, tab: tabRef.current, pageId: fieldRef.current?.split('-').slice(0, 2).join('-'), fieldId: fieldRef.current, changedAt: Date.now() });
+            presenceReadyRef.current = true;
+            lastPresenceRef.current = '';
+            void sendPresence('heartbeat', fieldRef.current);
           } else if (!cancelled && (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED')) {
+            presenceReadyRef.current = false;
             setLiveConnected(false);
             setActivePeople([]);
           }
         });
-        channelRef.current = channel;
       } catch { /* The app works in local demo mode when cloud is not configured. */ }
     }
 
@@ -167,7 +209,7 @@ export default function Home() {
       }).catch(() => undefined);
     }, 7000);
     void sendPresence('heartbeat', fieldRef.current);
-    const heartbeat = window.setInterval(() => { void sendPresence('heartbeat', fieldRef.current); }, channel ? 2500 : 1000);
+    const heartbeat = channel ? null : window.setInterval(() => { void sendPresence('heartbeat', fieldRef.current); }, 1000);
     const onVisible = () => { if (document.visibilityState === 'visible') void sendPresence('heartbeat', fieldRef.current); };
     const onUnload = () => { void sendPresence('leave'); };
     window.addEventListener('beforeunload', onUnload);
@@ -176,13 +218,17 @@ export default function Home() {
     return () => {
       cancelled = true;
       window.clearInterval(poll);
-      window.clearInterval(heartbeat);
+      if (heartbeat !== null) window.clearInterval(heartbeat);
       window.removeEventListener('beforeunload', onUnload);
       window.removeEventListener('focus', onVisible);
       document.removeEventListener('visibilitychange', onVisible);
       setLiveConnected(false);
+      presenceReadyRef.current = false;
+      if (presenceTimerRef.current) clearTimeout(presenceTimerRef.current);
+      presenceTimerRef.current = null;
+      lastPresenceRef.current = '';
       if (!channel) void sendPresence('leave');
-      if (channel && client) { void channel.untrack(); void client.removeChannel(channel); }
+      if (channel && client) void client.removeChannel(channel);
       if (channelRef.current === channel) channelRef.current = null;
     };
     // Presence channel is keyed to the selected identity for this browser session.
