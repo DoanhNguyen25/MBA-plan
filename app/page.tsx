@@ -73,7 +73,8 @@ export default function Home() {
   const getFieldLabel = useCallback((id?: string) => {
     const field = manifestRef.current?.fields.find((f) => f.id === id);
     if (!field) return 'đang trong tài liệu';
-    return `${field.tab.toUpperCase()} · trang ${field.page.split('-').pop()} · ${field.label.slice(0, 50)}${field.label.length > 50 ? '…' : ''}`;
+    const label = manifestRef.current?.baseState[field.id]?.value.replace(/\s+/g, ' ') ?? field.label;
+    return `${field.tab.toUpperCase()} · trang ${field.page.split('-').pop()} · ${label.slice(0, 50)}${label.length > 50 ? '…' : ''}`;
   }, []);
 
   const applyRemoteEdit = useCallback((raw: Record<string, unknown>) => {
@@ -90,7 +91,7 @@ export default function Home() {
       return next;
     });
     const field = manifestRef.current?.fields.find((f) => f.id === id);
-    const label = field ? `${field.tab.toUpperCase()} · ${field.label.slice(0, 42)}` : id;
+    const label = field ? `${field.tab.toUpperCase()} · ${(manifestRef.current?.baseState[id]?.value.replace(/\s+/g, ' ') ?? field.label).slice(0, 42)}` : id;
     setActivity((prev) => [{ name: by, label, when: at }, ...prev].slice(0, 8));
   }, []);
 
@@ -261,7 +262,7 @@ export default function Home() {
     setEdits(next); editsRef.current = next;
     try { localStorage.setItem('change-plan-edits', JSON.stringify(next)); } catch { /* ignored */ }
     const fieldId = selected.id;
-    const fieldLabel = `${selected.tab.toUpperCase()} · ${selected.label.slice(0, 42)}`;
+    const fieldLabel = `${selected.tab.toUpperCase()} · ${(manifest?.baseState[selected.id]?.value.replace(/\s+/g, ' ') ?? selected.label).slice(0, 42)}`;
     setActivity((prev) => [{ name: actor.name, label: fieldLabel, when: now }, ...prev].slice(0, 8));
     try {
       const response = await fetch('/api/changes', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ fieldId, value, fontSize: fs, editor: actor.name }) });
@@ -276,8 +277,8 @@ export default function Home() {
 
   const openEditor = (field: Field) => {
     setSelected(field);
-    setDraft(edits[field.id]?.value ?? field.value);
-    setFontSize(edits[field.id]?.fs ?? field.fs);
+    setDraft(edits[field.id]?.value ?? manifest?.baseState[field.id]?.value ?? field.value);
+    setFontSize(edits[field.id]?.fs ?? manifest?.baseState[field.id]?.fs ?? field.fs);
     fieldRef.current = field.id;
     void sendPresence('heartbeat', field.id);
   };
@@ -325,7 +326,7 @@ export default function Home() {
   const filteredFields = useMemo(() => {
     if (!search.trim()) return null;
     const needle = search.toLocaleLowerCase('vi');
-    return new Set((manifest?.fields ?? []).filter((f) => `${f.label} ${edits[f.id]?.value ?? f.value}`.toLocaleLowerCase('vi').includes(needle)).map((f) => f.id));
+    return new Set((manifest?.fields ?? []).filter((f) => `${edits[f.id]?.value ?? manifest?.baseState[f.id]?.value ?? f.value}`.toLocaleLowerCase('vi').includes(needle)).map((f) => f.id));
   }, [manifest, search, edits]);
 
   if (manifestError) return <div className="load-error">{manifestError}</div>;
@@ -400,8 +401,9 @@ export default function Home() {
                   const isSearchHit = filteredFields?.has(field.id);
                   const searchHidden = filteredFields !== null && !isSearchHit;
                   return <div key={field.id} className={`field-wrap ${isOver ? 'has-value' : ''} ${editingPerson ? 'remote-editing' : ''} ${searchHidden ? 'search-dim' : ''} ${isSearchHit ? 'search-hit' : ''}`} style={{ left: field.x, top: field.y, width: Math.max(22, field.w), height: Math.max(14, field.h) }}>
+                    {isOver && (field.tab === 'b4' || field.tab === 'b5') && <span className="field-mask" aria-hidden="true" />}
                     {isOver && <span className="field-value" style={{ left: 0, top: 0, width: Math.max(field.w, 42), minHeight: Math.max(field.h, 14), fontSize: edit?.fs ?? manifest.baseState[field.id]?.fs ?? field.fs }}>{value}</span>}
-                    <button className="field-hit" aria-label={`Sửa: ${field.label}`} title={`Sửa: ${field.label}`} onClick={() => openEditor(field)} />
+                    <button className="field-hit" aria-label={`Sửa: ${value.replace(/\s+/g, ' ').slice(0, 90)}`} title={`Sửa: ${value.replace(/\s+/g, ' ').slice(0, 90)}`} onClick={() => openEditor(field)} />
                     {editingPerson && <span className="editing-tag" style={{ '--avatar': COLORS[editingPerson.name] ?? '#698099' } as React.CSSProperties}>{editingPerson.name} đang sửa</span>}
                   </div>;
                 })}
@@ -432,7 +434,7 @@ export default function Home() {
     {selected && <div className="modal-backdrop" onMouseDown={(e) => { if (e.target === e.currentTarget) { setSelected(null); fieldRef.current = undefined; void sendPresence('heartbeat'); } }}>
       <section className="editor-modal" role="dialog" aria-modal="true" aria-labelledby="edit-title">
         <div className="modal-top"><div><span className="eyebrow">CHỈNH SỬA NỘI DUNG</span><h2 id="edit-title">Cập nhật câu trả lời</h2></div><button onClick={() => { setSelected(null); fieldRef.current = undefined; void sendPresence('heartbeat'); }} aria-label="Đóng">×</button></div>
-        <p className="edit-location"><span>⌖</span>{selected.tab.toUpperCase()} · Trang {selected.page.split('-').pop()}<small>{selected.label.slice(0, 90)}</small></p>
+        <p className="edit-location"><span>⌖</span>{selected.tab.toUpperCase()} · Trang {selected.page.split('-').pop()}<small>{(manifest.baseState[selected.id]?.value.replace(/\s+/g, ' ') ?? selected.label).slice(0, 90)}</small></p>
         <textarea autoFocus value={draft} onChange={(e) => setDraft(e.target.value)} onKeyDown={(e) => { if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') void saveEdit(); }} placeholder="Nhập nội dung…" />
         <div className="modal-controls"><label>Cỡ chữ <input type="number" min="6" max="25" step="0.5" value={fontSize} onChange={(e) => setFontSize(Number(e.target.value))} /></label><span className="editing-self"><span className="avatar" style={{ '--avatar': COLORS[actor.name] } as React.CSSProperties}>{actor.name[0]}</span>{actor.name} đang chỉnh sửa</span><button className="reset-button" onClick={() => void resetField()}>Khôi phục</button><button className="cancel-button" onClick={() => { setSelected(null); fieldRef.current = undefined; void sendPresence('heartbeat'); }}>Hủy</button><button className="save-button" onClick={() => void saveEdit()} disabled={saving}>{saving ? 'Đang lưu…' : 'Lưu thay đổi'}</button></div>
         <div className="modal-hint">Nhấn <kbd>⌘</kbd> + <kbd>Enter</kbd> để lưu nhanh</div>
